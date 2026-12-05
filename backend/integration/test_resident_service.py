@@ -47,11 +47,19 @@ class ResidentServiceTests(unittest.TestCase):
         by_item = {row["item"]: row for row in rows}
         self.assertEqual(by_item["python"]["status"], "supported")
         self.assertEqual(by_item["credential"]["status"], "replaced")
-        self.assertEqual(by_item["browser"]["status"], "disabled")
         self.assertEqual(by_item["dsh_bridge"]["status"], "disabled")
         self.assertEqual(by_item["ofm"]["status"], "disabled")
         self.assertEqual(len(rows), 11)
         self.assertTrue(all(row["note"] for row in rows))
+
+    def test_browser_inventory_tracks_installed_kernel_not_operating_system(self):
+        with patch.object(svc, "browser_installed", return_value=True):
+            browser = next(row for row in svc.inventory() if row["item"] == "browser")
+            self.assertEqual(browser["status"], "supported")
+        with patch.object(svc, "browser_installed", return_value=False):
+            browser = next(row for row in svc.inventory() if row["item"] == "browser")
+            self.assertEqual(browser["status"], "disabled")
+            self.assertIn("未检测到", browser["note"])
 
     def test_inventory_returns_copies(self):
         first = svc.inventory()

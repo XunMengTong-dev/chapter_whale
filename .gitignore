@@ -13,3 +13,7 @@ backend/playwright-browsers/
 .v0*/
 test/release-cache/
 test/ws-*/
+backend/fanqie_auto_publish/qrcode.png
+backend/fanqie_auto_publish/state.json
+backend/fanqie_auto_publish/.publication/
+backend/fanqie_auto_publish/.publication-account.lock

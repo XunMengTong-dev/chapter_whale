@@ -1,8 +1,8 @@
-"""Linux amd64 常驻存稿服务：单协调器、检查点、健康分项与卷校验。
+"""Linux amd64 常驻服务：单协调器、检查点、健康分项与卷校验。
 
 本模块只做「服务化」这一层：认领与写稿完全复用 scheduler/run_once，
 不复制生成、审查、落稿逻辑。目标机是可独立运行的 Linux amd64，
-不依赖 Windows DSH、浏览器或 OFM；首版关闭未验证渠道。
+不依赖 Windows DSH 或 OFM；检测到 Playwright Chromium 时可执行浏览器发表。
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ INVENTORY: List[Dict[str, str]] = [
     {"item": "signal", "status": "supported", "note": "SIGTERM/SIGINT 停认领，当前章结束后写检查点退出"},
     {"item": "timezone", "status": "supported", "note": "任务时区来自 zoneinfo，缺少 tzdata 时显式回退并标记"},
     {"item": "credential", "status": "replaced", "note": "DPAPI 密文不迁移，目标机重新配置密钥"},
-    {"item": "browser", "status": "disabled", "note": "首版不装 Chromium，不开放浏览器发表"},
+    {"item": "browser", "status": "supported", "note": "复用 Python Playwright；检测到 Chromium 后开放浏览器发表"},
     {"item": "free_service", "status": "disabled", "note": "免费池策略不因平台变化而改变，首版不启用"},
     {"item": "dsh_bridge", "status": "disabled", "note": "不依赖 Windows DSH 宿主模型，远程管理仅本机"},
     {"item": "ofm", "status": "disabled", "note": "未验证的 OFM 运行时在首版关闭"},
@@ -64,9 +64,46 @@ def service_paths(root: Optional[Path] = None) -> Dict[str, Path]:
     }
 
 
+def browser_installed() -> bool:
+    """检测 Playwright Chromium 是否可用；发布能力取决于实际内核而不是操作系统。"""
+    roots: List[Path] = []
+    override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if override and override != "0":
+        roots.append(Path(override).expanduser())
+    roots.append(bridge.COMBINED_ROOT / "playwright-browsers")
+    if sys.platform == "darwin":
+        roots.append(Path.home() / "Library" / "Caches" / "ms-playwright")
+    elif os.name != "nt":
+        roots.append(Path.home() / ".cache" / "ms-playwright")
+
+    seen = set()
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            if any(resolved.glob("chromium-*")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def inventory() -> List[Dict[str, str]]:
     """能力盘点（E01.1）：支持/替换/关闭三态，供部署核对。"""
-    return [dict(row) for row in INVENTORY]
+    rows = [dict(row) for row in INVENTORY]
+    browser = next(row for row in rows if row["item"] == "browser")
+    if browser_installed():
+        browser.update(status="supported",
+                       note="Playwright Chromium 已安装；发布前仍需账号登录和页面回读确认")
+    else:
+        browser.update(status="disabled",
+                       note="未检测到 Playwright Chromium；安装内核后开放浏览器发表")
+    return rows
 
 
 def service_now(tz_name: str = "Asia/Shanghai") -> datetime:

@@ -97,6 +97,24 @@ class PublicationTest(unittest.TestCase):
         return publish.publish_batch(platform or FakePlatform(), files or [self.source], self.archive,
                                      "测试书", "账号A", report=self.report, **kwargs)
 
+    def test_preflight_rejects_short_body_before_browser_launch(self):
+        with self.assertRaises(publish.PublicationBlocked) as caught:
+            publish.validate_submission_length([self.source])
+        self.assertEqual(str(caught.exception), "body_too_short")
+        self.source.write_text("正" * 1500, encoding="utf-8")
+        checked = publish.validate_submission_length([self.source])
+        self.assertEqual(checked, [{"chapter_id": 1, "characters": 1500}])
+
+    def test_parse_chapter_label_accepts_spaces_and_ignores_row_metadata(self):
+        self.assertEqual(publish.parse_chapter_label("第1章 玄雾惊变"), (1, "玄雾惊变"))
+        self.assertEqual(publish.parse_chapter_label("第24章 自动化测试章节"), (24, "自动化测试章节"))
+        self.assertEqual(publish.parse_chapter_label("第3章：战灵初现"), (3, "战灵初现"))
+        self.assertEqual(
+            publish.parse_chapter_label("第2章 幽冥洞启\n1482\n已发布\n2023-03-05 12:30"),
+            (2, "幽冥洞启"),
+        )
+        self.assertIsNone(publish.parse_chapter_label("章节名称\n字数\n审核状态"))
+
     def test_confirmation_body_receipt_then_archive(self):
         result = self.run_batch()
         self.assertEqual(result["exit_code"], 0)
@@ -207,10 +225,19 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(self.run_batch(platform)["exit_code"], 2)
                 self.assertNotIn("open_editor", platform.calls)
 
-    def test_explicit_draft_can_be_resumed(self):
-        platform = FakePlatform(status="草稿")
-        self.assertEqual(self.run_batch(platform)["exit_code"], 0)
-        self.assertIn("open_editor", platform.calls)
+    def test_draft_overwrite_requires_explicit_environment_gate(self):
+        blocked = FakePlatform(status="草稿")
+        with patch.object(publish, "OVERWRITE_DRAFT", False):
+            result = self.run_batch(blocked)
+        self.assertEqual(result["exit_code"], 2)
+        self.assertEqual(result["reason"], "existing_draft_requires_overwrite")
+        self.assertNotIn("open_editor", blocked.calls)
+
+        allowed = FakePlatform(status="草稿")
+        with patch.object(publish, "OVERWRITE_DRAFT", True):
+            result = self.run_batch(allowed)
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn("open_editor", allowed.calls)
 
     def test_ai_declaration_exception_stops_before_click(self):
         platform = FakePlatform(fail="settings")

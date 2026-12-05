@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import re
 import sys
 import time
@@ -20,13 +21,61 @@ try:
     from .publication_safety import (PublicationBlocked, account_lock, archive_confirmed,
         atomic_json, body_digest, digest_file, journal_path, normalized_body,
         queue_lock, read_json_strict, utc_now, validate_origin_plan)
+    from .browser_stealth import launch_context, stealth_available
 except ImportError:
     from publication_safety import (PublicationBlocked, account_lock, archive_confirmed,
         atomic_json, body_digest, digest_file, journal_path, normalized_body,
         queue_lock, read_json_strict, utc_now, validate_origin_plan)
+    from browser_stealth import launch_context, stealth_available
 
 STATE_FILE, CHAPTERS_DIR, UPLOADED_DIR = "state.json", "chapters", "uploaded"
 BOOK_MANAGE_URL = "https://fanqienovel.com/main/writer/book-manage"
+PUBLICATION_DIR = Path(__file__).resolve().parent / ".publication"
+DEBUG_DIR = PUBLICATION_DIR / "debug"
+MIN_SUBMISSION_CHARS = 1000
+
+
+def _env_bool(name, default=False):
+    """Parse common true/false environment values without surprising truthiness."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "y", "on"}:
+        return True
+    if value in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+HEADLESS = _env_bool("HEADLESS", _env_bool("NOVEL_HELPER_HEADLESS", False))
+OVERWRITE_DRAFT = _env_bool("OVERWRITE_DRAFT", False)
+HUMAN_TYPE_ENABLED = _env_bool("HUMAN_TYPE_ENABLED", True)
+
+
+def _env_int_range(name, default, minimum, maximum):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+HUMAN_TYPE_CHUNK_MIN = _env_int_range("HUMAN_TYPE_CHUNK_MIN", 24, 4, 500)
+HUMAN_TYPE_CHUNK_MAX = max(
+    HUMAN_TYPE_CHUNK_MIN,
+    _env_int_range("HUMAN_TYPE_CHUNK_MAX", 72, HUMAN_TYPE_CHUNK_MIN, 1000),
+)
+HUMAN_TYPE_CHAR_DELAY_MIN_MS = _env_int_range("HUMAN_TYPE_CHAR_DELAY_MIN_MS", 8, 0, 200)
+HUMAN_TYPE_CHAR_DELAY_MAX_MS = max(
+    HUMAN_TYPE_CHAR_DELAY_MIN_MS,
+    _env_int_range("HUMAN_TYPE_CHAR_DELAY_MAX_MS", 28, HUMAN_TYPE_CHAR_DELAY_MIN_MS, 500),
+)
+HUMAN_TYPE_PAUSE_MIN_MS = _env_int_range("HUMAN_TYPE_PAUSE_MIN_MS", 50, 0, 5000)
+HUMAN_TYPE_PAUSE_MAX_MS = max(
+    HUMAN_TYPE_PAUSE_MIN_MS,
+    _env_int_range("HUMAN_TYPE_PAUSE_MAX_MS", 150, HUMAN_TYPE_PAUSE_MIN_MS, 10000),
+)
 UNATTENDED = os.getenv("NOVEL_HELPER_UNATTENDED", "").lower() in {"1", "true", "yes", "on"}
 AI_USED = os.getenv("NOVEL_HELPER_AI_USED", "1").lower() in {"1", "true", "yes", "on"}
 ACTIVE_DIALOGS = '[role="dialog"]:not(.zoomModal-exit):not(.zoomModal-exit-active), .ant-modal:not(.zoomModal-exit):not(.zoomModal-exit-active), .arco-modal:not(.zoomModal-exit):not(.zoomModal-exit-active)'
@@ -77,7 +126,7 @@ def capture_failure_diagnostics(adapter):
         if page is None or page.is_closed():
             page=getattr(adapter,'page',None)
         if page is None:return None
-        folder=Path(__file__).resolve().parent/'.publication'/'debug'
+        folder=DEBUG_DIR
         folder.mkdir(parents=True,exist_ok=True)
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         image=folder/f'failure-{stamp}.png'
@@ -126,6 +175,48 @@ def _safe_click(locator, timeout=CLICK_TIMEOUT_MS):
         return True
     except Exception:
         return False
+
+
+CHAPTER_LABEL_RE = re.compile(
+    r'^第\s*0*(\d+)\s*章(?:\s*[：:、._\-＿]\s*|\s+)?(.*)$'
+)
+
+
+def parse_chapter_label(text):
+    """Parse platform text such as ``第1章 玄雾惊变`` without metadata."""
+    first_line = next((line.strip() for line in str(text or "").splitlines()
+                       if line.strip()), "")
+    match = CHAPTER_LABEL_RE.fullmatch(first_line)
+    if not match:
+        return None
+    chapter_id = int(match.group(1))
+    if chapter_id <= 0:
+        return None
+    return chapter_id, match.group(2).strip()
+
+
+def body_character_count(text):
+    """Count non-whitespace body characters used by the preflight gate."""
+    return len(re.sub(r"\s+", "", str(text or "")))
+
+
+def validate_submission_length(files, minimum=MIN_SUBMISSION_CHARS):
+    """Fail before Chromium/page loading when any queued chapter is too short."""
+    checked = []
+    for source in files:
+        chapter = parse_chapter(source)
+        count = body_character_count(chapter["body"])
+        if count < minimum:
+            print(
+                f"[ERROR] 正文少于{minimum}字，平台拒绝提交："
+                f"第{chapter['chapter_id']}章实际 {count} 字。",
+                file=sys.stderr,
+            )
+            raise PublicationBlocked("body_too_short")
+        checked.append({"chapter_id": chapter["chapter_id"], "characters": count})
+    for item in checked:
+        print(f"[PREFLIGHT] 正文字数检查通过：第{item['chapter_id']}章 {item['characters']} 字")
+    return checked
 
 
 def parse_chapter(path):
@@ -303,7 +394,7 @@ class FanqieDOM:
         typo_advisory = (allow_settings and self.allow_typo_advisory and len(visible) == 1 and
                          '检测到你还有错别字未修改，是否确定提交？' in visible[0].inner_text())
         if visible and not (settings_panel or typo_advisory):
-            path=Path('.publication')/'debug'
+            path=DEBUG_DIR
             path.mkdir(parents=True,exist_ok=True)
             atomic_json(path/'last-dialog.json',{'url':page.url,'dialogs':[d.inner_text()[:2500] for d in visible]})
             page.screenshot(path=str(path/'last-dialog.png'),full_page=True)
@@ -388,17 +479,68 @@ class FanqieDOM:
             raise PublicationBlocked('pagination_unrecognized')
         return None
 
+    def row_locator(self):
+        return self.list_root().locator('tbody tr, [role="row"], .chapter-item')
+
+    def row_chapter_labels(self, row):
+        """Return clean ``(number, title)`` pairs extracted from one table row.
+
+        The chapter link/name is normally a clean cell, but some Fanqie layouts
+        render the chapter label, word count, audit status and publication time
+        inside one row text block.  Parse the label cell/first line instead of
+        requiring the requested title to exist as a standalone exact text node.
+        """
+        candidates = []
+        try:
+            first_line = next((line.strip() for line in row.inner_text().splitlines()
+                               if line.strip()), "")
+            if first_line:
+                candidates.append(first_line)
+        except Exception:
+            pass
+        for selector in (
+            'a',
+            '.chapter-name',
+            '[class*="chapter-name"]',
+            '[class*="chapter-title"]',
+            'td',
+        ):
+            try:
+                candidates.extend(row.locator(selector).all_inner_texts())
+            except Exception:
+                continue
+        result = []
+        seen = set()
+        for candidate in candidates:
+            parsed = parse_chapter_label(candidate)
+            if parsed and parsed not in seen:
+                seen.add(parsed)
+                result.append(parsed)
+        return result
+
+    def visible_chapters(self):
+        result = []
+        rows = self.row_locator()
+        for i in range(rows.count()):
+            row = rows.nth(i)
+            if not row.is_visible():
+                continue
+            for chapter_id, title in self.row_chapter_labels(row):
+                result.append((chapter_id, title, row))
+        return result
+
+    def current_visible_titles(self):
+        return [f"第{chapter_id}章 {title}".strip()
+                for chapter_id, title, _ in self.visible_chapters()]
+
     def list_fingerprint(self):
-        rows=self.list_root().locator('tbody tr, [role="row"], .chapter-item')
+        rows=self.row_locator()
         identities=set()
-        pattern=re.compile(r'^第\s*(\d+)\s*章(?:\s+.*)?$')
         for i in range(rows.count()):
             row=rows.nth(i)
             if not row.is_visible():continue
-            names=row.get_by_text(pattern,exact=True).all_inner_texts()
-            for name in names:
-                match=pattern.fullmatch(name.strip())
-                if match:identities.add(('chapter',str(int(match[1]))))
+            for chapter_id, title in self.row_chapter_labels(row):
+                identities.add(('chapter', str(chapter_id)))
             unnamed=row.get_by_role('link',name='未命名草稿',exact=True)
             for j in range(unnamed.count()):
                 href=unnamed.nth(j).get_attribute('href')
@@ -432,10 +574,12 @@ class FanqieDOM:
         self.wait_list_changed(before)
         return True
 
-    def rows(self, chapter_id):
-        number = re.compile(rf"^第\s*0*{chapter_id}\s*章(?:\s+.+)?$")
-        return self.list_root().locator('tr, [role="row"], .chapter-item').filter(
-            has=self.page.get_by_text(number, exact=True))
+    def row_for_chapter(self, chapter_id):
+        found = [row for number, _title, row in self.visible_chapters()
+                 if number == int(chapter_id)]
+        if len(found) != 1:
+            raise PublicationBlocked("chapter_row_missing")
+        return found[0]
 
     def list_root(self):
         tabs=self.page.locator('[role="tab"][aria-selected="true"]')
@@ -449,7 +593,10 @@ class FanqieDOM:
     def scan_tab(self, name, chapter):
         self.select_tab(name)
         seen, matches = set(), []
-        for _ in range(100):
+        target_id = int(chapter["chapter_id"])
+        target_title = str(chapter["title"]).strip()
+        page_number = 1
+        while page_number <= 100:
             self.assert_book()
             root=self.list_root()
             tables = root.locator('table, [role="table"], [role="grid"]')
@@ -464,19 +611,30 @@ class FanqieDOM:
             if fingerprint in seen:
                 raise PublicationBlocked("pagination_loop")
             seen.add(fingerprint)
-            rows = self.rows(chapter["chapter_id"])
-            for i in range(rows.count()):
-                row = rows.nth(i)
-                if not row.is_visible():
+
+            visible = self.visible_chapters()
+            titles = [f"第{number}章 {title}".strip() for number, title, _ in visible]
+            print(f"[existing_scan] tab={name!r} page={page_number} titles={titles!r}")
+            for number, observed_title, row in visible:
+                if number != target_id:
                     continue
-                full_title=rf'^第\s*0*{chapter["chapter_id"]}\s*章\s+{re.escape(chapter["title"])}$'
-                if row.get_by_text(chapter["title"], exact=True).count() != 1 and row.get_by_text(re.compile(full_title)).count()!=1:
+                if observed_title != target_title:
+                    print(f"[existing_scan] title_mismatch chapter={target_id} "
+                          f"expected={target_title!r} observed={observed_title!r}")
                     raise PublicationBlocked("existing_chapter_title_mismatch")
-                status = [s for s in ("草稿", "已发布", "审核中", "待审核", "待发布", "发布失败", "已驳回") if row.get_by_text(s, exact=True).count() == 1]
-                if name=='草稿箱' and not status:status=['草稿']
+                status = [s for s in ("草稿", "已发布", "审核中", "待审核", "待发布", "发布失败", "已驳回")
+                          if row.get_by_text(s, exact=True).count() == 1]
+                if name=='草稿箱' and not status:
+                    status=['草稿']
                 if len(status) != 1 or name == "草稿箱" and status[0] != "草稿":
                     raise PublicationBlocked("chapter_status_ambiguous")
-                matches.append({"status": status[0], "tab": name, "page": len(seen)})
+                matches.append({
+                    "status": status[0],
+                    "tab": name,
+                    "page": page_number,
+                    "title": observed_title,
+                })
+
             if name=='草稿箱':
                 anonymous=root.locator('tbody tr').filter(has=self.page.get_by_text('未命名草稿',exact=True))
                 for i in range(anonymous.count()):
@@ -499,9 +657,11 @@ class FanqieDOM:
                         reader.wait_for_function('document.body.innerText.trim().length>0',timeout=10000)
                         raw=reader.locator('body').inner_text().removeprefix('未命名草稿').strip()
                         if body_digest(raw)==chapter['body_sha256']:
-                            matches.append({'status':'草稿','tab':name,'page':len(seen),'row_link':href,'anonymous':True})
+                            matches.append({'status':'草稿','tab':name,'page':page_number,'row_link':href,'anonymous':True})
                     finally:reader.close()
-            if not self.advance_page():return matches
+            if not self.advance_page():
+                return matches
+            page_number += 1
         raise PublicationBlocked("pagination_limit")
 
     def existing(self, chapter):
@@ -516,7 +676,8 @@ class FanqieDOM:
             if not self.advance_page():raise PublicationBlocked('pagination_missing')
         if existing.get('row_link'):
             rows=self.page.locator('tr').filter(has=self.page.locator('a[href="'+existing['row_link']+'"]'))
-        else:rows=self.rows(chapter["chapter_id"])
+        else:
+            return self.row_for_chapter(chapter["chapter_id"])
         return unique_visible(rows, "chapter_row_missing")
 
     def open_editor(self, chapter, existing):
@@ -533,6 +694,73 @@ class FanqieDOM:
         self.editor = self.after_click(self.page, control)
         self.assert_editor_book(self.editor)
         self.dismiss_onboarding(self.editor)
+
+    def _typing_pause(self, minimum_ms=None, maximum_ms=None):
+        low = HUMAN_TYPE_PAUSE_MIN_MS if minimum_ms is None else minimum_ms
+        high = HUMAN_TYPE_PAUSE_MAX_MS if maximum_ms is None else maximum_ms
+        time.sleep(random.uniform(low, high) / 1000.0)
+
+    def _human_type_chunked(self, locator, text):
+        """Type text in small chunks, pausing between chunks like a person."""
+        offset = 0
+        while offset < len(text):
+            size = random.randint(HUMAN_TYPE_CHUNK_MIN, HUMAN_TYPE_CHUNK_MAX)
+            chunk = text[offset:offset + size]
+            delay = random.randint(HUMAN_TYPE_CHAR_DELAY_MIN_MS, HUMAN_TYPE_CHAR_DELAY_MAX_MS)
+            locator.type(chunk, delay=delay)
+            offset += len(chunk)
+            if offset < len(text):
+                self._typing_pause()
+
+    def _human_type_body(self, body, text, *, structured):
+        """Replace editor content and type it without a synthetic bulk paste."""
+        body.click(timeout=CLICK_TIMEOUT_MS)
+        body.press("Control+A")
+        # The first typed character replaces the selection. Do not press
+        # Backspace first: ProseMirror may replace its editable paragraph with a
+        # bare root node, changing paragraph/newline semantics.
+        self._typing_pause(30, 90)
+        if not structured:
+            self._human_type_chunked(body, text)
+            return
+        # ProseMirror renders paragraph boundaries as a blank line. A single
+        # newline inside a paragraph is represented by Shift+Enter (<br>).
+        blocks = text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
+        for block_index, block in enumerate(blocks):
+            if block_index:
+                body.press("Enter")
+                self._typing_pause()
+            lines = block.split("\n")
+            for line_index, line in enumerate(lines):
+                if line_index:
+                    body.press("Shift+Enter")
+                    self._typing_pause(25, 80)
+                if line:
+                    self._human_type_chunked(body, line)
+
+    def _paste_body(self, body, text):
+        """Compatibility fallback for deployments that explicitly disable typing."""
+        body.click(timeout=CLICK_TIMEOUT_MS)
+        body.press('Control+A')
+        body.evaluate(r'''(element, text) => {
+            const data = new DataTransfer();
+            data.setData('text/plain', text);
+            // Plain-text ProseMirror paste makes every newline a new
+            // paragraph. Preserve single line breaks as BR elements.
+            const holder = document.createElement('div');
+            text.split('\n\n').forEach(block => {
+                const p = document.createElement('p');
+                block.split('\n').forEach((line, i) => {
+                    if (i) p.appendChild(document.createElement('br'));
+                    p.appendChild(document.createTextNode(line));
+                });
+                holder.appendChild(p);
+            });
+            data.setData('text/html', holder.innerHTML);
+            element.dispatchEvent(new ClipboardEvent('paste', {
+                clipboardData: data, bubbles: true, cancelable: true
+            }));
+        }''', text)
 
     def fill(self, chapter, volume):
         self.guard(self.editor)
@@ -555,30 +783,17 @@ class FanqieDOM:
             self.guard(self.editor)
             number.fill(str(chapter['chapter_id']))
             title.fill(chapter['title'])
-            if self.editor.locator('.serial-editor-content .ProseMirror').count():
-                # Deliver a paste to this editor, independent of the user's
-                # foreground window and shared OS clipboard.
-                body.click(timeout=CLICK_TIMEOUT_MS)
-                body.press('Control+A')
-                body.evaluate(r'''(element, text) => {
-                    const data = new DataTransfer();
-                    data.setData('text/plain', text);
-                    // Plain-text ProseMirror paste makes every newline a new
-                    // paragraph. Preserve single line breaks as BR elements.
-                    const holder = document.createElement('div');
-                    text.split('\n\n').forEach(block => {
-                        const p = document.createElement('p');
-                        block.split('\n').forEach((line, i) => {
-                            if (i) p.appendChild(document.createElement('br'));
-                            p.appendChild(document.createTextNode(line));
-                        });
-                        holder.appendChild(p);
-                    });
-                    data.setData('text/html', holder.innerHTML);
-                    element.dispatchEvent(new ClipboardEvent('paste', {
-                        clipboardData: data, bubbles: true, cancelable: true
-                    }));
-                }''',chapter['body'])
+            prose_mirror = bool(self.editor.locator('.serial-editor-content .ProseMirror').count())
+            if HUMAN_TYPE_ENABLED:
+                try:
+                    contenteditable = bool(body.evaluate("el => el.isContentEditable"))
+                except Exception:
+                    contenteditable = False
+                self._human_type_body(body, chapter['body'],
+                                      structured=prose_mirror or contenteditable)
+            elif prose_mirror:
+                # Explicit opt-out: retain the previous atomic paste path.
+                self._paste_body(body, chapter['body'])
             else:
                 body.fill(chapter['body'])
             deadline=time.monotonic()+5
@@ -608,7 +823,7 @@ class FanqieDOM:
             self.dismiss_onboarding(self.editor,allow_cloud=False)
             dialogs=self.editor.locator(ACTIVE_DIALOGS).filter(visible=True)
             if dialogs.count()>1:
-                path=Path('.publication')/'debug';path.mkdir(parents=True,exist_ok=True)
+                path=DEBUG_DIR;path.mkdir(parents=True,exist_ok=True)
                 atomic_json(path/'last-dialog.json',{'url':self.editor.url,'dialogs':dialogs.evaluate_all("els=>els.map(e=>({tag:e.tagName,cls:e.className,role:e.getAttribute('role'),text:e.innerText.slice(0,2500)}))")})
                 self.editor.screenshot(path=str(path/'last-dialog.png'),full_page=True)
                 raise PublicationBlocked('unexpected_dialog')
@@ -871,8 +1086,20 @@ def publish_batch(adapter, files, destination, book, account, volume=None, ai_us
             atomic_json(journal, entry)
             stage = "existing_scan"
             existing = adapter.existing(chapter)
-            if existing and existing["status"] != "草稿":
-                raise PublicationBlocked("existing_chapter_requires_reconciliation")
+            if existing:
+                if existing["status"] != "草稿":
+                    raise PublicationBlocked("existing_chapter_requires_reconciliation")
+                if not OVERWRITE_DRAFT:
+                    print(
+                        "[DRAFT] 发现同章同题草稿；如需覆盖，请设置 "
+                        "OVERWRITE_DRAFT=True。",
+                        file=sys.stderr,
+                    )
+                    raise PublicationBlocked("existing_draft_requires_overwrite")
+                print(
+                    f"[DRAFT] OVERWRITE_DRAFT=True：将进入编辑并覆盖"
+                    f"第{chapter['chapter_id']}章 {chapter['title']}"
+                )
             stage = "open_editor"
             adapter.open_editor(chapter, existing)
             stage = "fill"
@@ -1080,14 +1307,20 @@ def main(argv=None):
             if origin.get("queue_book") != files[0].parent.name:
                 raise PublicationBlocked("origin_queue_book_mismatch")
             validate_origin_plan(origin, files, book, args.account)
+            if not args.reconcile_only:
+                validate_submission_length(files)
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=False)
+                print(f"Playwright Chromium 启动模式：{'headless' if HEADLESS else 'headed'}")
+                print(f"反检测伪装：{'playwright-stealth 已启用' if stealth_available() else '未安装，仅使用启动参数伪装'}")
+                browser, context = launch_context(
+                    playwright, headless=HEADLESS, storage_state=str(state),
+                )
                 try:
-                    context = browser.new_context(storage_state=str(state))
                     adapter=FanqieDOM(context,origin.get('allow_typo_advisory') is True)
                     result = (reconcile_batch(adapter,files,destination,book,args.account,report,origin)
                         if args.reconcile_only else publish_batch(adapter,files,destination,book,args.account,volume,AI_USED,report,origin))
                 finally:
+                    context.close()
                     browser.close()
         print(f"平台明确确认并归档 {result['confirmed_count']} 章；退出码 {result['exit_code']}。报告：{report}")
         return result["exit_code"]
